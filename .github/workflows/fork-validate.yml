@@ -1,0 +1,82 @@
+name: Fork validation
+
+# Builds the app and runs its unit tests for pull requests into this fork.
+# fork-upstream-sync.yml also calls it, to test the original's updates merged in.
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      upstream:
+        description: Commit of the original to merge in before validating
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-validate-${{ inputs.upstream || github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  gradle:
+    name: ${{ matrix.name }}
+    # The original's updates are validated by fork-upstream-sync.yml instead.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != 'NuvioMedia/NuvioTV'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Build
+            task: assembleFullDebug
+          - name: Unit tests
+            task: testFullDebugUnitTest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: ${{ inputs.upstream && '0' || '1' }}
+          persist-credentials: false
+
+      - name: Merge the original's update
+        if: inputs.upstream
+        env:
+          UPSTREAM: ${{ inputs.upstream }}
+        run: |
+          git fetch --quiet --no-tags https://github.com/NuvioMedia/NuvioTV.git "${UPSTREAM}"
+          git -c user.name=fork-validation -c user.email=fork-validation@invalid \
+            merge --no-edit "${UPSTREAM}"
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: ${{ matrix.name }}
+        run: |
+          printf 'TRAKT_CLIENT_ID=ci-test\nTRAKT_CLIENT_SECRET=ci-test\n' > local.properties
+          ./gradlew -PprCi=true ":app:${{ matrix.task }}" --continue --stacktrace
+
+      - name: Summarize unit tests
+        if: ${{ !cancelled() && matrix.name == 'Unit tests' }}
+        run: python3 .github/scripts/test-results.py
+
+      - name: Upload the APK
+        if: matrix.name == 'Build'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: nuviott-debug-apk
+          path: app/build/outputs/apk/full/debug/app-full-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload the test reports
+        if: ${{ !cancelled() && matrix.name == 'Unit tests' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unit-test-reports
+          path: app/build/reports/tests/testFullDebugUnitTest
+          retention-days: 14
